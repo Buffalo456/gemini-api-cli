@@ -493,6 +493,7 @@ func TestRegisterRemovesRawDecisionsGroup(t *testing.T) {
 	agentRun := &cobra.Command{Use: "run", RunE: noopRunE}
 	agentRun.Flags().String("body", "", "")
 	agentGroup.AddCommand(agentRun)
+	agentGroup.AddCommand(&cobra.Command{Use: "status", RunE: noopRunE})
 	root.AddCommand(agentGroup)
 	authGroup := &cobra.Command{Use: "auth"}
 	authGroup.AddCommand(&cobra.Command{Use: "login", RunE: noopRunE})

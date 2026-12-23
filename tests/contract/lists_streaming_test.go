@@ -448,6 +448,11 @@ func TestAllListCommandsSupportPagination(t *testing.T) {
 		if len(cmd.Commands()) > 0 {
 			return
 		}
+		for p := cmd; p != nil; p = p.Parent() {
+			if p.Annotations["speakeasy_settings_command"] == "true" {
+				return
+			}
+		}
 		name := cmd.Name()
 		isListNamed := name == "list" || strings.HasPrefix(name, "list-") || strings.HasSuffix(name, "-list")
 		hasPageFlags := cmd.Flags().Lookup("page-token") != nil || cmd.Flags().Lookup("page-size") != nil

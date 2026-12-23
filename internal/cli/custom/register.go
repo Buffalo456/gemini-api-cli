@@ -100,6 +100,11 @@ func register(root *cobra.Command) error {
 		usage.MarkDynamic(uploadCmd)
 		files.AddCommand(uploadCmd)
 	}
+	if findChild(files, "download") == nil {
+		downloadCmd := newFilesDownloadCmd()
+		usage.MarkDynamic(downloadCmd)
+		files.AddCommand(downloadCmd)
+	}
 	if err := normalizeIdentifier(findChild(files, "get"), "file", normalizeFilePositional); err != nil {
 		return fmt.Errorf("files get: %w", err)
 	}
@@ -175,6 +180,15 @@ func register(root *cobra.Command) error {
 		return fmt.Errorf("auth login: %w", err)
 	}
 	if err := attachInteractionInputs(root); err != nil {
+		return err
+	}
+	if err := attachInteractionFlags(root); err != nil {
+		return err
+	}
+	if err := attachAgentStatusPorcelain(root); err != nil {
+		return err
+	}
+	if err := attachProfileSupport(root); err != nil {
 		return err
 	}
 

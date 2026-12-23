@@ -196,11 +196,11 @@ func TestPorcelainHelpCopy(t *testing.T) {
 		if result.err != nil {
 			t.Fatalf("files --help failed: %v\nstderr: %s", result.err, result.stderr)
 		}
-		if strings.Contains(strings.ToLower(result.stdout), "download") {
-			t.Errorf("files --help advertises a download command that does not exist:\n%s", result.stdout)
+		if !strings.Contains(result.stdout, "download") {
+			t.Errorf("files --help should list the download subcommand:\n%s", result.stdout)
 		}
 	})
-	for _, args := range [][]string{{"tts"}, {"analyze"}, {"transcribe"}, {"files", "upload"}} {
+	for _, args := range [][]string{{"tts"}, {"analyze"}, {"transcribe"}, {"files", "upload"}, {"files", "download"}} {
 		name := strings.Join(args, " ")
 		t.Run(name, func(t *testing.T) {
 			result := runCLI(t, t.TempDir(), nil, append(args, "--help")...)

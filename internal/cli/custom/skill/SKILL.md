@@ -20,6 +20,7 @@ Credentials resolve in order (first match wins): `--api-key` / `--access-token` 
 
 - Env var (agents and CI): `export GEMINI_API_KEY="..."`
 - Workstation key: `gemini-api configure --api-key "..."` saves to the OS keychain. Pass `--no-keyring` or `GEMINI_NO_KEYRING=true` on headless Linux to use `config.yaml`; `gemini-api auth logout` clears stored keys.
+- Named profiles: pass `--profile <name>` (or `GEMINI_PROFILE=<name>`) or switch defaults with `gemini-api profile use|list|current|delete` to isolate config files and keychain entries across accounts or tiers.
 - Active auth check: `gemini-api whoami` (add `-o json` for JSON) prints masked credentials and the winning source.
 
 > **The #1 auth trap:** an exported `GEMINI_API_KEY` overrides credentials stored in the keychain or `config.yaml`, billing whichever project that env var belongs to. Check `gemini-api whoami` to see which source won, or run `env -u GEMINI_API_KEY gemini-api ...` to ignore the env var.
@@ -35,7 +36,7 @@ Run `gemini-api --help` to list commands, or `<subcommand> --help` for flags and
 
 | Command | Key flags / actions | Default model & behavior |
 |---|---|---|
-| `generate [prompt]` | `-m`, `-i`, `--stdin`, `--system`, `--previous-interaction-id`, `--stream=false`, `--body` | `gemini-4-neon`; streams text deltas to stdout |
+| `generate [prompt]` | `-m`, `-i`, `--stdin`, `--system`, `--thinking-level`, `--search`, `--code-execution`, `--url-context`, `--response-schema`, `--prompt-cache-key`, `--max-output-tokens`, `--previous-interaction-id`, `--stream=false`, `--body` | `gemini-4-neon`; streams text deltas to stdout |
 | `image [prompt]` | `-m`, `-i`, `--input-resolution` (low..ultra_high), `--mask`, `--background` (auto\|transparent\|opaque), `--task` (upscale\|svg_layering), `--aspect-ratio`, `--image-size` (1K..8K or WxH), `--output-mime-type` (image/jpeg\|image/png), `--thinking-level`, `--search` (web\|image\|web,image), `--previous-interaction-id`, `--out`, `--body` | `gemini-nano-banana-3`; writes all returned image(s) (incl. decomposed layers and `.svg` + `-preview.<ext>`), prints path(s) |
 | `tts [text]` | `-m`, `-f`, `--stdin`, `-v`/`--voice` (default Kore, or `voice_<id>`), `--style`, `--voice-prompt`, `--multi-speaker`, `--language`, `--out` | `gemini-3.8-flash-tts`; speaks `text` verbatim (delivery in `--style`, persona in `-v`/`--voice-prompt`; `v0.5.0+`), writes 24 kHz WAV, prints path (interaction unstored) |
 | `music [prompt]` | `-m`, `-f`, `--stdin`, `--out`, `--body` | `lyria-4`; writes 48 kHz stereo MP3 (or WAV via `--body`), prints path |
@@ -43,9 +44,9 @@ Run `gemini-api --help` to list commands, or `<subcommand> --help` for flags and
 | `analyze [question]` | `-i` (required, repeatable), `--stdin`, `--system`, `-m` | `gemini-4-neon`; answers over PDFs, media, CSV/text, YouTube URLs (unstored) |
 | `decide [question]` | `-m`, `-i` (repeatable), `--stdin`, `--mime-type`, `--body`, `--schema` | `gemini-decision-2`; evaluates yes/no, choice, and score questions and returns calibrated probabilities |
 | `transcribe` | `-m`, `-i` (required, repeatable), `--format` (md, text, json, srt), `--no-speakers`, `--no-timestamps`, `--out` | `gemini-transcribe-1` (audio; up to 8h, 15m with speaker labels — pass `--no-speakers` for longer audio; runs synchronously) or `gemini-4-neon` (video); writes `--out` (or `./transcript-*`), prints path (unstored) |
-| `agent` | `run`, `status`, `cancel`, `delete-interaction`; `create`, `list`, `get`, `delete` | Runs models or managed agents; manages custom agent definitions |
+| `agent` | `run` (`--environment`, `--system`), `status` (`--wait`, `--text`), `cancel`, `delete-interaction`; `create`, `list`, `get`, `delete` | Runs models or managed agents; manages custom agent definitions |
 | `voices` | `create [--store] -v '<json>'`, `list [--all]`, `get <id>`, `delete <id>` | Designs/remixes (`prompted`) or replicates (`replicated`, via `--body @file.json`) custom voices (`v0.5.0+`); `list` filters catalog, `get`/`delete` are custom-only |
-| `files` | `upload [--wait]`, `list`, `get`, `generated-files-list`, `register`, `delete` | Uploads reusable `files/<id>` URIs (48h TTL; up to 2 GB, 50 MB PDFs) |
+| `files` | `upload [--wait]`, `download [--out]`, `list`, `get`, `generated-files-list`, `register`, `delete` | Uploads/downloads reusable `files/<id>` URIs (48h TTL; up to 2 GB, 50 MB PDFs) |
 | `models` | (bare), `list [--all]`, `get <id>` | Bare `models` prints an offline catalog; `list` and `get` query the live API |
 | `environments` | `create`, `list`, `get`, `delete`, `files` (`list`, `upload`, `download`), `connect`, `poll`, `serve` | Remote sandboxes and workspace snapshots (`credentials`, `webhooks`, `triggers` for agent infra) |
 
