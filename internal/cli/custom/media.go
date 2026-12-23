@@ -37,10 +37,10 @@ import (
 	"github.com/google-gemini/gemini-api-cli/internal/flagutil"
 	"github.com/google-gemini/gemini-api-cli/internal/interactive"
 	"github.com/google-gemini/gemini-api-cli/internal/output"
+	"github.com/google-gemini/gemini-api-cli/internal/sdk"
 	"github.com/google-gemini/gemini-api-cli/internal/sdk/models/genai"
 	"github.com/google-gemini/gemini-api-cli/internal/sdk/models/interactions"
 	"github.com/google-gemini/gemini-api-cli/internal/sdk/models/operations"
-	"github.com/google-gemini/gemini-api-cli/internal/sdk"
 	"github.com/google-gemini/gemini-api-cli/internal/sdk/sdkinternal/hooks"
 	"github.com/google-gemini/gemini-api-cli/internal/usage"
 	"github.com/spf13/cobra"
@@ -438,47 +438,78 @@ func classifyMediaInput(cmd *cobra.Command, arg, ref string, allowYouTube bool) 
 	return mediaInputRemoteFile, nil
 }
 
+// autoUploadEnabled reports whether the global --auto-upload flag is active.
+func autoUploadEnabled(cmd *cobra.Command) bool {
+	if cmd == nil {
+		return false
+	}
+	v, _ := flagutil.GetBoolFlag(cmd, "auto-upload")
+	return v
+}
+
+// attachAutoUploadFlag registers the global --auto-upload flag on the root
+// command so every media-accepting command (analyze, transcribe, generate,
+// image, video, decide, agent run) can opt into automatic Files API uploads
+// for local files exceeding the inline request budget.
+func attachAutoUploadFlag(root *cobra.Command) {
+	if root.PersistentFlags().Lookup("auto-upload") == nil {
+		root.PersistentFlags().Bool("auto-upload", false, "Automatically upload local media inputs larger than the inline limit via the Files API and wait until ACTIVE")
+		_ = root.PersistentFlags().SetAnnotation("auto-upload", "speakeasy:group", []string{"Network"})
+	}
+}
+
 // checkLocalFile enforces what an inline input must satisfy — a non-empty
 // regular file within the inline cap whose MIME type the API and the command
 // accept — and returns its inline cost and MIME type.
 func checkLocalFile(path, mimeOverride, ref string, policy mediaPolicy) (int64, string, error) {
+	cost, mimeType, _, err := checkLocalFileAllowOversize(path, mimeOverride, ref, policy, false)
+	return cost, mimeType, err
+}
+
+// checkLocalFileAllowOversize validates a local file and, when allowAutoUpload
+// is true and a non-text file exceeds the inline limit, reports needsUpload=true
+// with cost=0 instead of returning an inline-limit usage error.
+func checkLocalFileAllowOversize(path, mimeOverride, ref string, policy mediaPolicy, allowAutoUpload bool) (int64, string, bool, error) {
 	info, err := os.Stat(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return 0, "", usageError(ref + ": file not found")
+			return 0, "", false, usageError(ref + ": file not found")
 		}
-		return 0, "", usageError(fmt.Sprintf("%s: cannot access file: %v", ref, err))
+		return 0, "", false, usageError(fmt.Sprintf("%s: cannot access file: %v", ref, err))
 	}
 	if !info.Mode().IsRegular() {
-		return 0, "", usageError(ref + ": not a regular file")
+		return 0, "", false, usageError(ref + ": not a regular file")
 	}
 	if info.Size() == 0 {
-		return 0, "", usageError(ref + ": file is empty")
+		return 0, "", false, usageError(ref + ": file is empty")
 	}
 	mimeType := detectMIME(path, mimeOverride)
 	if mimeType == "" {
-		return 0, "", usageError(ref+": cannot determine the MIME type",
+		return 0, "", false, usageError(ref+": cannot determine the MIME type",
 			"Pass --mime-type explicitly (for example --mime-type audio/mp3)")
 	}
 	class, sendable := contentClassOf(mimeType)
 	if !sendable {
-		return 0, "", usageError(fmt.Sprintf("%s: MIME type %s is not accepted by the Interactions API", ref, mimeType),
+		return 0, "", false, usageError(fmt.Sprintf("%s: MIME type %s is not accepted by the Interactions API", ref, mimeType),
 			"Supported inputs: images, audio, video, PDF, CSV, and text files; convert the file, or pass --mime-type if the detection is wrong")
 	}
 	if err := policy.checkClass(mimeType, ref); err != nil {
-		return 0, "", err
+		return 0, "", false, err
 	}
 	cost := inlineCost(info.Size(), class)
 	if cost > maxInlineBytes && class == contentText {
 		// Text travels inline only; an uploaded copy could not be referenced.
-		return 0, "", usageError(fmt.Sprintf("%s: text file is %d bytes; this CLI sends text inline, up to %d MB per request", ref, info.Size(), maxInlineBytes>>20))
+		return 0, "", false, usageError(fmt.Sprintf("%s: text file is %d bytes; this CLI sends text inline, up to %d MB per request", ref, info.Size(), maxInlineBytes>>20))
 	}
 	if cost > maxInlineBytes {
-		return 0, "", usageError(
+		if allowAutoUpload {
+			return 0, mimeType, true, nil
+		}
+		return 0, "", false, usageError(
 			fmt.Sprintf("%s: file is %d bytes (%d as base64); this CLI keeps inline requests under %d MB", ref, info.Size(), cost, maxInlineRequestBytes>>20),
-			fmt.Sprintf("Run \"gemini-api files upload %s\" and pass the returned files/<id> instead", path))
+			fmt.Sprintf("Pass --auto-upload, or run \"gemini-api files upload %s\" and pass the returned files/<id> instead", path))
 	}
-	return cost, mimeType, nil
+	return cost, mimeType, false, nil
 }
 
 // probeLocalFile confirms the file is readable. A file bound for a text block
@@ -503,36 +534,54 @@ func probeLocalFile(path, mimeType, ref string) error {
 }
 
 // prevalidateMediaInputs validates every local input before any response-
-// dependent Files API lookup can run. This preserves all-or-nothing probing:
-// a bad later path cannot occur after an earlier remote request was previewed
-// or sent. Probing each file also catches permissions and mislabelled text.
-func prevalidateMediaInputs(cmd *cobra.Command, inputs []string, mimeOverride string, policy mediaPolicy) error {
+// dependent Files API lookup or auto-upload can run. This preserves
+// all-or-nothing probing: a bad later path cannot occur after an earlier
+// remote request was previewed or sent. Returns the set of 0-based input
+// indices that should be auto-uploaded via the Files API.
+func prevalidateMediaInputs(cmd *cobra.Command, inputs []string, mimeOverride string, policy mediaPolicy) (map[int]bool, error) {
+	autoUpload := autoUploadEnabled(cmd)
+	var uploadSet map[int]bool
 	var inlineBytes int64
 	for i, raw := range inputs {
 		arg := strings.TrimSpace(raw)
 		ref := inputRef(i+1, arg)
 		kind, err := classifyMediaInput(cmd, arg, ref, policy.allowYouTube)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if kind != mediaInputLocal {
 			continue
 		}
-		cost, mimeType, err := checkLocalFile(arg, mimeOverride, ref, policy)
+		cost, mimeType, needsUpload, err := checkLocalFileAllowOversize(arg, mimeOverride, ref, policy, autoUpload)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if err := probeLocalFile(arg, mimeType, ref); err != nil {
-			return err
+			return nil, err
+		}
+		if needsUpload {
+			if uploadSet == nil {
+				uploadSet = map[int]bool{}
+			}
+			uploadSet[i] = true
+			continue
+		}
+		if policy.enforceCumulative && inlineBytes+cost > maxInlineBytes {
+			class, _ := contentClassOf(mimeType)
+			if autoUpload && class != contentText {
+				if uploadSet == nil {
+					uploadSet = map[int]bool{}
+				}
+				uploadSet[i] = true
+				continue
+			}
+			return nil, usageError(
+				fmt.Sprintf("%s: cumulative inline inputs (base64 included) exceed this CLI's %d MB request budget", ref, maxInlineRequestBytes>>20),
+				fmt.Sprintf("Pass --auto-upload, or run \"gemini-api files upload %s\" and pass the returned files/<id> instead", arg))
 		}
 		inlineBytes += cost
-		if policy.enforceCumulative && inlineBytes > maxInlineBytes {
-			return usageError(
-				fmt.Sprintf("%s: cumulative inline inputs (base64 included) exceed this CLI's %d MB request budget", ref, maxInlineRequestBytes>>20),
-				fmt.Sprintf("Run \"gemini-api files upload %s\" and pass the returned files/<id> instead", arg))
-		}
 	}
-	return nil
+	return uploadSet, nil
 }
 
 // resolveMediaSources is the shared front half of analyze/transcribe: it
@@ -542,7 +591,8 @@ func resolveMediaSources(cmd *cobra.Command, inputs []string, policy mediaPolicy
 	if len(inputs) > 1 && strings.TrimSpace(mimeOverride) != "" {
 		return nil, nil, usageError("--mime-type can only be used with exactly one --input")
 	}
-	if err := prevalidateMediaInputs(cmd, inputs, mimeOverride, policy); err != nil {
+	uploadSet, err := prevalidateMediaInputs(cmd, inputs, mimeOverride, policy)
+	if err != nil {
 		return nil, nil, err
 	}
 	s, err := client.NewClient(cmd)
@@ -551,7 +601,7 @@ func resolveMediaSources(cmd *cobra.Command, inputs []string, policy mediaPolicy
 	}
 	sources := make([]*mediaSource, 0, len(inputs))
 	for i, input := range inputs {
-		src, err := resolveMediaSource(cmd, s, input, mimeOverride, i+1, policy)
+		src, err := resolveMediaSourceWithUpload(cmd, s, input, mimeOverride, i+1, policy, uploadSet[i])
 		if err != nil {
 			return nil, nil, err
 		}
@@ -561,10 +611,16 @@ func resolveMediaSources(cmd *cobra.Command, inputs []string, policy mediaPolicy
 }
 
 // resolveMediaSource turns one analyze/transcribe --input into a request
-// part. Existing regular local files win, explicit files/<id> references are
-// resolved through files.get, and analyze may additionally allow YouTube
-// URLs.
+// part without auto-uploading oversized files.
 func resolveMediaSource(cmd *cobra.Command, s *sdk.GeminiAPI, arg, mimeOverride string, index int, policy mediaPolicy) (*mediaSource, error) {
+	return resolveMediaSourceWithUpload(cmd, s, arg, mimeOverride, index, policy, false)
+}
+
+// resolveMediaSourceWithUpload turns one --input into a request part. Existing
+// regular local files win (auto-uploading via the Files API when autoUpload is
+// true), explicit files/<id> references are resolved through files.get, and
+// analyze may additionally allow YouTube URLs.
+func resolveMediaSourceWithUpload(cmd *cobra.Command, s *sdk.GeminiAPI, arg, mimeOverride string, index int, policy mediaPolicy, autoUpload bool) (*mediaSource, error) {
 	arg = strings.TrimSpace(arg)
 	ref := inputRef(index, arg)
 	kind, err := classifyMediaInput(cmd, arg, ref, policy.allowYouTube)
@@ -585,12 +641,53 @@ func resolveMediaSource(cmd *cobra.Command, s *sdk.GeminiAPI, arg, mimeOverride 
 		name, id, _ := normalizeFileID(fileArg)
 		return resolveRemoteFile(cmd, s, name, id, mimeOverride, ref, policy)
 	}
-	_, mimeType, err := checkLocalFile(arg, mimeOverride, ref, policy)
+	_, mimeType, needsUpload, err := checkLocalFileAllowOversize(arg, mimeOverride, ref, policy, autoUpload)
 	if err != nil {
 		return nil, err
 	}
+	if autoUpload || needsUpload {
+		return autoUploadMediaSource(cmd, arg, mimeType, ref)
+	}
 	abs, _ := filepath.Abs(arg)
 	return &mediaSource{path: arg, ref: ref, label: abs, mimeType: mimeType}, nil
+}
+
+// autoUploadMediaSource uploads a local media file via the Files API, waits
+// until it is ACTIVE, and returns a URI-backed mediaSource. Under --dry-run it
+// previews the upload requests and returns a placeholder URI block.
+func autoUploadMediaSource(cmd *cobra.Command, path, mimeType, ref string) (*mediaSource, error) {
+	file, err := uploadLocalFileForMedia(cmd, path, mimeType)
+	if err != nil {
+		return nil, err
+	}
+	abs, _ := filepath.Abs(path)
+	if isDryRun(cmd) {
+		placeholderURI := expandedFilesURI(cmd, "files/dry-run-auto-upload")
+		return &mediaSource{
+			content:  mediaContentBlock(mimeType, placeholderURI, false),
+			ref:      ref,
+			label:    abs,
+			mimeType: mimeType,
+		}, nil
+	}
+	name := ""
+	if file != nil && file.Name != nil {
+		name = *file.Name
+	}
+	uri := expandedFilesURI(cmd, name)
+	if file != nil && file.URI != nil && strings.TrimSpace(*file.URI) != "" {
+		uri = *file.URI
+	}
+	label := name
+	if label == "" {
+		label = abs
+	}
+	return &mediaSource{
+		content:  mediaContentBlock(mimeType, uri, false),
+		ref:      ref,
+		label:    label,
+		mimeType: mimeType,
+	}, nil
 }
 
 // checkRemoteFileActive verifies that a Files API metadata response carries a

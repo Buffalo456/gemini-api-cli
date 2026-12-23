@@ -40,9 +40,9 @@ import (
 	"github.com/google-gemini/gemini-api-cli/internal/flagutil"
 	"github.com/google-gemini/gemini-api-cli/internal/interactive"
 	"github.com/google-gemini/gemini-api-cli/internal/output"
+	"github.com/google-gemini/gemini-api-cli/internal/sdk"
 	"github.com/google-gemini/gemini-api-cli/internal/sdk/models/interactions"
 	"github.com/google-gemini/gemini-api-cli/internal/sdk/models/operations"
-	"github.com/google-gemini/gemini-api-cli/internal/sdk"
 	"github.com/google-gemini/gemini-api-cli/internal/usage"
 	"github.com/spf13/cobra"
 )
@@ -362,7 +362,8 @@ func runImagePorcelain(c *cobra.Command, args []string, original func(*cobra.Com
 	}
 
 	isUpscale := params.task == string(interactions.ImageConfigTaskUpscale)
-	if err := prevalidateImageLocalFiles(c, inputs, mimeOverride, isUpscale, maskPath); err != nil {
+	uploadSet, err := prevalidateImageLocalFiles(c, inputs, mimeOverride, isUpscale, maskPath)
+	if err != nil {
 		return err
 	}
 
@@ -393,7 +394,7 @@ func runImagePorcelain(c *cobra.Command, args []string, original func(*cobra.Com
 			if isUpscale || (maskPath != "" && i == 0) {
 				policy = imageOnlyPolicy
 			}
-			src, srcErr := resolveMediaSource(c, s, input, mimeOverride, i+1, policy)
+			src, srcErr := resolveMediaSourceWithUpload(c, s, input, mimeOverride, i+1, policy, uploadSet[i])
 			if srcErr != nil {
 				return srcErr
 			}
@@ -963,7 +964,9 @@ func mergeImageBlocksIntoInput(mediaBlocks []any, existing any) (any, error) {
 	return mergeMediaBlocksIntoInput(mediaBlocks, existing)
 }
 
-func prevalidateImageLocalFiles(cmd *cobra.Command, inputs []string, mimeOverride string, upscaleOnly bool, maskPath string) error {
+func prevalidateImageLocalFiles(cmd *cobra.Command, inputs []string, mimeOverride string, upscaleOnly bool, maskPath string) (map[int]bool, error) {
+	autoUpload := autoUploadEnabled(cmd)
+	var uploadSet map[int]bool
 	var inlineBytes int64
 	for i, raw := range inputs {
 		arg := strings.TrimSpace(raw)
@@ -977,50 +980,65 @@ func prevalidateImageLocalFiles(cmd *cobra.Command, inputs []string, mimeOverrid
 		if err != nil {
 			if isYouTubeURL(arg) {
 				if upscaleOnly {
-					return usageError(ref + ": YouTube URLs are not supported with --task upscale; pass local image files or files/<id>")
+					return nil, usageError(ref + ": YouTube URLs are not supported with --task upscale; pass local image files or files/<id>")
 				}
-				return usageError(ref + ": YouTube URLs cannot be used as the base image for --mask; pass a local image file or files/<id>")
+				return nil, usageError(ref + ": YouTube URLs cannot be used as the base image for --mask; pass a local image file or files/<id>")
 			}
-			return err
+			return nil, err
 		}
 		if kind != mediaInputLocal {
 			continue
 		}
-		cost, mimeType, err := checkLocalFile(arg, mimeOverride, ref, policy)
+		cost, mimeType, needsUpload, err := checkLocalFileAllowOversize(arg, mimeOverride, ref, policy, autoUpload)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if err := probeLocalFile(arg, mimeType, ref); err != nil {
-			return err
+			return nil, err
+		}
+		if needsUpload {
+			if uploadSet == nil {
+				uploadSet = map[int]bool{}
+			}
+			uploadSet[i] = true
+			continue
+		}
+		if policy.enforceCumulative && inlineBytes+cost > maxInlineBytes {
+			class, _ := contentClassOf(mimeType)
+			if autoUpload && class != contentText {
+				if uploadSet == nil {
+					uploadSet = map[int]bool{}
+				}
+				uploadSet[i] = true
+				continue
+			}
+			return nil, usageError(
+				fmt.Sprintf("%s: cumulative inline inputs (base64 included) exceed this CLI's %d MB request budget", ref, maxInlineRequestBytes>>20),
+				fmt.Sprintf("Pass --auto-upload, or run \"gemini-api files upload %s\" and pass the returned files/<id> instead", arg))
 		}
 		inlineBytes += cost
-		if policy.enforceCumulative && inlineBytes > maxInlineBytes {
-			return usageError(
-				fmt.Sprintf("%s: cumulative inline inputs (base64 included) exceed this CLI's %d MB request budget", ref, maxInlineRequestBytes>>20),
-				fmt.Sprintf("Run \"gemini-api files upload %s\" and pass the returned files/<id> instead", arg))
-		}
 	}
 	if maskPath == "" {
-		return nil
+		return uploadSet, nil
 	}
 	maskRef := fmt.Sprintf("--mask %q", maskPath)
 	kind, err := classifyMaskInput(cmd, maskPath, maskRef)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if kind != mediaInputLocal {
-		return nil
+		return uploadSet, nil
 	}
 	cost, err := checkLocalPNGMask(maskPath, maskRef)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if inlineBytes+cost > maxInlineBytes {
-		return usageError(
+		return nil, usageError(
 			fmt.Sprintf("%s: cumulative inline inputs (base64 included) exceed this CLI's %d MB request budget", maskRef, maxInlineRequestBytes>>20),
 			fmt.Sprintf("Run \"gemini-api files upload %s\" and pass the returned files/<id> instead", maskPath))
 	}
-	return nil
+	return uploadSet, nil
 }
 
 func classifyMaskInput(cmd *cobra.Command, arg, ref string) (mediaInputKind, error) {

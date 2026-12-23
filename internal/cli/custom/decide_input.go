@@ -31,8 +31,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/google-gemini/gemini-api-cli/internal/config"
-	"github.com/google-gemini/gemini-api-cli/internal/sdk/models/interactions"
 	"github.com/google-gemini/gemini-api-cli/internal/sdk"
+	"github.com/google-gemini/gemini-api-cli/internal/sdk/models/interactions"
 	"github.com/spf13/cobra"
 )
 
@@ -337,6 +337,7 @@ type decideParsedInput struct {
 	fileName   string // canonical "files/<id>" for remote files
 	fileID     string // bare "<id>" for remote files
 	inlineCost int64
+	autoUpload bool
 	// Single-pass cache for local UTF-8 text files read during prevalidation.
 	hasCachedText bool
 	cachedText    string
@@ -347,6 +348,7 @@ func prevalidateDecideInputs(cmd *cobra.Command, inputs []string, mimeOverride p
 	if len(inputs) == 0 {
 		return nil, 0, false, nil
 	}
+	autoUpload := autoUploadEnabled(cmd)
 	parsed := make([]decideParsedInput, 0, len(inputs))
 	var inlineBytes int64
 	hasNonBlank := false
@@ -451,7 +453,7 @@ func prevalidateDecideInputs(cmd *cobra.Command, inputs []string, mimeOverride p
 		// 6. Existing local path wins even if spelled like files/<name>.
 		info, statErr := os.Stat(arg)
 		if statErr == nil {
-			cost, pm, err := checkDecideLocalFile(arg, info, mimeOverride, ref)
+			cost, pm, needsUpload, err := checkDecideLocalFileAllowOversize(arg, info, mimeOverride, ref, autoUpload)
 			if err != nil {
 				return nil, 0, false, err
 			}
@@ -461,8 +463,10 @@ func prevalidateDecideInputs(cmd *cobra.Command, inputs []string, mimeOverride p
 				arg:        arg,
 				mime:       pm,
 				inlineCost: cost,
+				autoUpload: needsUpload,
 			}
-			if class, _ := decideContentClassOf(pm.mimeType); class == contentText {
+			class, _ := decideContentClassOf(pm.mimeType)
+			if class == contentText {
 				raw, err := readFileBounded(arg, maxInlineBytes, ref)
 				if err != nil {
 					return nil, 0, false, err
@@ -496,12 +500,20 @@ func prevalidateDecideInputs(cmd *cobra.Command, inputs []string, mimeOverride p
 				}
 				hasNonBlank = true
 			}
-			inlineBytes += item.inlineCost
-			if inlineBytes > maxInlineBytes {
-				return nil, 0, false, usageError(
-					fmt.Sprintf("%s: cumulative inline inputs (base64 included) exceed this CLI's %d MB request budget", ref, maxInlineRequestBytes>>20),
-					fmt.Sprintf("Run \"gemini-api files upload %s\" and pass the returned files/<id> instead", arg),
-				)
+			if !item.autoUpload {
+				if inlineBytes+item.inlineCost > maxInlineBytes {
+					if autoUpload && class != contentText {
+						item.autoUpload = true
+						item.inlineCost = 0
+					} else {
+						return nil, 0, false, usageError(
+							fmt.Sprintf("%s: cumulative inline inputs (base64 included) exceed this CLI's %d MB request budget", ref, maxInlineRequestBytes>>20),
+							fmt.Sprintf("Pass --auto-upload, or run \"gemini-api files upload %s\" and pass the returned files/<id> instead", arg),
+						)
+					}
+				} else {
+					inlineBytes += item.inlineCost
+				}
 			}
 			parsed = append(parsed, item)
 			continue
@@ -537,47 +549,50 @@ func prevalidateDecideInputs(cmd *cobra.Command, inputs []string, mimeOverride p
 	return parsed, inlineBytes, hasNonBlank, nil
 }
 
-func checkDecideLocalFile(pathStr string, info os.FileInfo, mimeOverride parsedDecideMIME, ref string) (int64, parsedDecideMIME, error) {
+func checkDecideLocalFileAllowOversize(pathStr string, info os.FileInfo, mimeOverride parsedDecideMIME, ref string, allowAutoUpload bool) (int64, parsedDecideMIME, bool, error) {
 	if !info.Mode().IsRegular() {
-		return 0, parsedDecideMIME{}, usageError(ref + ": not a regular file")
+		return 0, parsedDecideMIME{}, false, usageError(ref + ": not a regular file")
 	}
 	if info.Size() == 0 {
-		return 0, parsedDecideMIME{}, usageError(ref + ": file is empty")
+		return 0, parsedDecideMIME{}, false, usageError(ref + ": file is empty")
 	}
 	pm := mimeOverride
 	if pm.mimeType == "" {
 		detected := canonicalRemoteMIME(detectMIME(pathStr, ""))
 		if detected == "" {
-			return 0, parsedDecideMIME{}, usageError(ref+": cannot determine the MIME type",
+			return 0, parsedDecideMIME{}, false, usageError(ref+": cannot determine the MIME type",
 				"Pass --mime-type explicitly (for example --mime-type image/png)")
 		}
 		pm = parsedDecideMIME{mimeType: detected}
 	}
 	class, sendable := decideContentClassOf(pm.mimeType)
 	if !sendable {
-		return 0, parsedDecideMIME{}, usageError(fmt.Sprintf("%s: MIME type %s is not accepted by Decisions", ref, pm.mimeType),
+		return 0, parsedDecideMIME{}, false, usageError(fmt.Sprintf("%s: MIME type %s is not accepted by Decisions", ref, pm.mimeType),
 			"Supported local inputs: images, audio, video, PDF, and text files (including CSV, JSON, and code); convert the file or pass --mime-type if detection is wrong")
 	}
 	if err := ensureL16SampleRate(pm, ref); err != nil {
-		return 0, parsedDecideMIME{}, err
+		return 0, parsedDecideMIME{}, false, err
 	}
 	cost := inlineCost(info.Size(), class)
 	if class == contentText {
 		if info.Size() > maxInlineBytes {
-			return 0, parsedDecideMIME{}, usageError(fmt.Sprintf("%s: text file is %d bytes; this CLI sends text inline, up to %d MB per request", ref, info.Size(), maxInlineBytes>>20))
+			return 0, parsedDecideMIME{}, false, usageError(fmt.Sprintf("%s: text file is %d bytes; this CLI sends text inline, up to %d MB per request", ref, info.Size(), maxInlineBytes>>20))
 		}
 		// Reserve 1 extra byte in case ensureTrailingNewline appends '\n'.
 		if cost+1 > maxInlineBytes {
-			return 0, parsedDecideMIME{}, usageError(fmt.Sprintf("%s: text file is %d bytes; this CLI sends text inline, up to %d MB per request", ref, info.Size(), maxInlineBytes>>20))
+			return 0, parsedDecideMIME{}, false, usageError(fmt.Sprintf("%s: text file is %d bytes; this CLI sends text inline, up to %d MB per request", ref, info.Size(), maxInlineBytes>>20))
 		}
 		cost++
 	} else if cost > maxInlineBytes {
-		return 0, parsedDecideMIME{}, usageError(
+		if allowAutoUpload {
+			return 0, pm, true, nil
+		}
+		return 0, parsedDecideMIME{}, false, usageError(
 			fmt.Sprintf("%s: file is %d bytes (%d as base64); this CLI keeps inline requests under %d MB", ref, info.Size(), cost, maxInlineRequestBytes>>20),
-			fmt.Sprintf("Run \"gemini-api files upload %s\" and pass the returned files/<id> instead", pathStr),
+			fmt.Sprintf("Pass --auto-upload, or run \"gemini-api files upload %s\" and pass the returned files/<id> instead", pathStr),
 		)
 	}
-	return cost, pm, nil
+	return cost, pm, false, nil
 }
 
 func (item decideParsedInput) buildBlock(cmd *cobra.Command, s *sdk.GeminiAPI) (map[string]any, int64, int64, error) {
@@ -593,6 +608,25 @@ func (item decideParsedInput) buildBlock(cmd *cobra.Command, s *sdk.GeminiAPI) (
 }
 
 func buildDecideLocalBlock(cmd *cobra.Command, item decideParsedInput) (map[string]any, int64, int64, error) {
+	if item.autoUpload {
+		file, err := uploadLocalFileForMedia(cmd, item.arg, item.mime.mimeType)
+		if err != nil {
+			return nil, 0, 0, err
+		}
+		if isDryRun(cmd) {
+			placeholderURI := expandedFilesURI(cmd, "files/dry-run-auto-upload")
+			return decideMediaBlockMap(item.mime, placeholderURI, false), 0, 0, nil
+		}
+		name := ""
+		if file != nil && file.Name != nil {
+			name = *file.Name
+		}
+		uri := expandedFilesURI(cmd, name)
+		if file != nil && file.URI != nil && strings.TrimSpace(*file.URI) != "" {
+			uri = *file.URI
+		}
+		return decideMediaBlockMap(item.mime, uri, false), 0, 0, nil
+	}
 	class, _ := decideContentClassOf(item.mime.mimeType)
 	if class == contentText && item.hasCachedText {
 		cost := int64(len(item.cachedText))

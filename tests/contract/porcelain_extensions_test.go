@@ -486,3 +486,211 @@ func TestNamedProfiles(t *testing.T) {
 		}
 	}
 }
+
+func TestAutoUploadOversizedMedia(t *testing.T) {
+	// Helper that creates a sparse-or-filled regular file of exact size.
+	writeSized := func(t *testing.T, dir, name string, size int64, prefix []byte) string {
+		t.Helper()
+		p := filepath.Join(dir, name)
+		f, err := os.Create(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(prefix) > 0 {
+			if _, err := f.Write(prefix); err != nil {
+				f.Close()
+				t.Fatal(err)
+			}
+		}
+		if err := f.Truncate(size); err != nil {
+			f.Close()
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	t.Run("analyze --auto-upload uploads oversized PDF, waits until ACTIVE, and sends URI", func(t *testing.T) {
+		var uploadStarts, uploadChunks, filePolls, interactionsCalls atomic.Int32
+		var interactionBody string
+
+		var serverURL string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/upload/v1beta/files" && r.Header.Get("X-Goog-Upload-Command") == "start":
+				uploadStarts.Add(1)
+				w.Header().Set("X-Goog-Upload-Url", serverURL+"/upload/v1beta/files?upload_id=sess-big")
+				w.WriteHeader(http.StatusOK)
+			case r.URL.Path == "/upload/v1beta/files" && r.URL.Query().Get("upload_id") == "sess-big":
+				uploadChunks.Add(1)
+				cmd := r.Header.Get("X-Goog-Upload-Command")
+				if strings.Contains(cmd, "finalize") {
+					w.Header().Set("X-Goog-Upload-Status", "final")
+					w.Header().Set("Content-Type", "application/json")
+					fmt.Fprintf(w, `{"file":{"name":"files/bigpdf1","uri":"%s/v1beta/files/bigpdf1","mimeType":"application/pdf","state":"PROCESSING"}}`, serverURL)
+				} else {
+					w.Header().Set("X-Goog-Upload-Status", "active")
+					w.WriteHeader(http.StatusOK)
+				}
+			case r.Method == http.MethodGet && r.URL.Path == "/v1beta/files/bigpdf1":
+				filePolls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprintf(w, `{"name":"files/bigpdf1","uri":"%s/v1beta/files/bigpdf1","mimeType":"application/pdf","state":"ACTIVE"}`, serverURL)
+			case r.Method == http.MethodPost && r.URL.Path == "/v1beta/interactions":
+				interactionsCalls.Add(1)
+				buf := make([]byte, 1<<20)
+				n, _ := r.Body.Read(buf)
+				interactionBody = string(buf[:n])
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, completedInteraction("Large PDF summarized.", ""))
+			default:
+				http.Error(w, "unexpected request: "+r.Method+" "+r.URL.String(), http.StatusNotFound)
+			}
+		}))
+		defer server.Close()
+		serverURL = server.URL
+
+		bigPDF := writeSized(t, t.TempDir(), "report.pdf", 15<<20, []byte("%PDF-1.4\n"))
+
+		// Without --auto-upload: fails with exit 2 and mentions --auto-upload.
+		noFlag := runCLI(t, t.TempDir(), nil, append(plainArgs(server.URL), "analyze", "-i", bigPDF, "Summarize")...)
+		if got := exitCode(t, noFlag); got != 2 || !strings.Contains(noFlag.stderr, "--auto-upload") {
+			t.Fatalf("without --auto-upload: exit=%d stderr=%s", got, noFlag.stderr)
+		}
+
+		// With --auto-upload: uploads 2 chunks, waits for ACTIVE, sends URI.
+		res := runCLI(t, t.TempDir(), nil, append(plainArgs(server.URL), "--auto-upload", "analyze", "-i", bigPDF, "Summarize")...)
+		if res.err != nil {
+			t.Fatalf("analyze --auto-upload failed: %v\nstderr: %s", res.err, res.stderr)
+		}
+		if strings.TrimSpace(res.stdout) != "Large PDF summarized." {
+			t.Errorf("stdout = %q, want Large PDF summarized.", res.stdout)
+		}
+		if uploadStarts.Load() != 1 || uploadChunks.Load() != 2 || filePolls.Load() != 1 || interactionsCalls.Load() != 1 {
+			t.Errorf("counts starts=%d chunks=%d polls=%d interactions=%d", uploadStarts.Load(), uploadChunks.Load(), filePolls.Load(), interactionsCalls.Load())
+		}
+		if !strings.Contains(interactionBody, "/v1beta/files/bigpdf1") || strings.Contains(interactionBody, `"data":`) {
+			t.Errorf("interaction body should reference URI, not inline data: %s", interactionBody)
+		}
+	})
+
+	t.Run("cumulative overflow uploads only overflowing input while keeping first inline", func(t *testing.T) {
+		var uploadStarts, filePolls atomic.Int32
+		var interactionBody string
+
+		var serverURL string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/upload/v1beta/files" && r.Header.Get("X-Goog-Upload-Command") == "start":
+				uploadStarts.Add(1)
+				w.Header().Set("X-Goog-Upload-Url", serverURL+"/upload/v1beta/files?upload_id=sess-img2")
+				w.WriteHeader(http.StatusOK)
+			case r.URL.Path == "/upload/v1beta/files" && r.URL.Query().Get("upload_id") == "sess-img2":
+				if strings.Contains(r.Header.Get("X-Goog-Upload-Command"), "finalize") {
+					w.Header().Set("X-Goog-Upload-Status", "final")
+					w.Header().Set("Content-Type", "application/json")
+					// Already ACTIVE on finalize -> zero poll GETs needed.
+					fmt.Fprintf(w, `{"file":{"name":"files/imgtwo","uri":"%s/v1beta/files/imgtwo","mimeType":"image/png","state":"ACTIVE"}}`, serverURL)
+				} else {
+					w.Header().Set("X-Goog-Upload-Status", "active")
+					w.WriteHeader(http.StatusOK)
+				}
+			case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1beta/files/"):
+				filePolls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprintf(w, `{"name":"files/imgtwo","uri":"%s/v1beta/files/imgtwo","mimeType":"image/png","state":"ACTIVE"}`, serverURL)
+			case r.Method == http.MethodPost && r.URL.Path == "/v1beta/interactions":
+				var raw json.RawMessage
+				_ = json.NewDecoder(r.Body).Decode(&raw)
+				interactionBody = string(raw)
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, completedInteraction("Compared two images.", ""))
+			default:
+				http.Error(w, "unexpected: "+r.Method+" "+r.URL.String(), http.StatusNotFound)
+			}
+		}))
+		defer server.Close()
+		serverURL = server.URL
+
+		dir := t.TempDir()
+		img1 := writeSized(t, dir, "a.png", 10<<20, []byte{0x89, 'P', 'N', 'G'})
+		img2 := writeSized(t, dir, "b.png", 10<<20, []byte{0x89, 'P', 'N', 'G'})
+
+		res := runCLI(t, t.TempDir(), nil, append(plainArgs(server.URL), "--auto-upload", "generate", "-i", img1, "-i", img2, "Compare", "--stream=false", "--jq", ".status")...)
+		if res.err != nil {
+			t.Fatalf("generate --auto-upload failed: %v\nstderr: %s", res.err, res.stderr)
+		}
+		if uploadStarts.Load() != 1 {
+			t.Errorf("uploadStarts = %d, want 1 (only overflowing second image)", uploadStarts.Load())
+		}
+		if filePolls.Load() != 0 {
+			t.Errorf("filePolls = %d, want 0 when finalize already returns ACTIVE", filePolls.Load())
+		}
+		if !strings.Contains(interactionBody, "/v1beta/files/imgtwo") || !strings.Contains(interactionBody, `"data":`) {
+			t.Errorf("expected both inline first image and URI second image in body")
+		}
+	})
+
+	t.Run("dry-run keyless previews upload chunks and interaction without network", func(t *testing.T) {
+		var hits atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer server.Close()
+
+		bigAudio := writeSized(t, t.TempDir(), "podcast.mp3", 15<<20, []byte("ID3"))
+		args := []string{
+			"--server-url", server.URL, "--api-version", "v1beta",
+			"--no-interactive", "--no-retries", "--color", "never",
+			"--dry-run", "-o", "json", "--auto-upload",
+			"analyze", "-i", bigAudio, "Summarize",
+		}
+		res := runCLI(t, t.TempDir(), nil, args...)
+		if res.err != nil {
+			t.Fatalf("dry-run --auto-upload failed: %v\nstderr: %s", res.err, res.stderr)
+		}
+		if hits.Load() != 0 {
+			t.Fatalf("dry-run hit server %d times", hits.Load())
+		}
+		previews := dryRunPreviewLines(t, res.stdout)
+		// 1 start + 2 upload chunks (8 MiB + 7 MiB) + 1 interaction POST = 4 requests.
+		if len(previews) != 4 {
+			t.Fatalf("previews = %d, want 4\nstdout:\n%s", len(previews), res.stdout)
+		}
+		lastReq := previews[3]["request"].(map[string]any)
+		bodyJSON, _ := json.Marshal(lastReq["body"])
+		if !strings.Contains(string(bodyJSON), "files/dry-run-auto-upload") {
+			t.Errorf("last preview body missing placeholder URI: %s", string(bodyJSON))
+		}
+	})
+
+	t.Run("decide --auto-upload dry-run previews upload and decision request", func(t *testing.T) {
+		bigImg := writeSized(t, t.TempDir(), "frame.jpg", 15<<20, []byte{0xFF, 0xD8, 0xFF})
+		res := runCLI(t, t.TempDir(), nil,
+			"--no-interactive", "--no-retries", "--color", "never",
+			"--dry-run", "-o", "json", "--auto-upload",
+			"decide", "-i", bigImg, "Is a package visible?",
+		)
+		if res.err != nil {
+			t.Fatalf("decide --auto-upload dry-run failed: %v\nstderr: %s", res.err, res.stderr)
+		}
+		previews := dryRunPreviewLines(t, res.stdout)
+		if len(previews) != 4 {
+			t.Fatalf("decide previews = %d, want 4", len(previews))
+		}
+	})
+
+	t.Run("oversized text file still fails with exit 2 even with --auto-upload", func(t *testing.T) {
+		bigText := writeSized(t, t.TempDir(), "huge.txt", 20<<20, []byte("hello\n"))
+		res := runCLI(t, t.TempDir(), nil,
+			"--no-interactive", "--dry-run", "--auto-upload",
+			"analyze", "-i", bigText, "Summarize",
+		)
+		if got := exitCode(t, res); got != 2 {
+			t.Fatalf("oversized text exit = %d, want 2\nstderr: %s", got, res.stderr)
+		}
+	})
+}

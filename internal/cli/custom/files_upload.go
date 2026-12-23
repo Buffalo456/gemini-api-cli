@@ -161,6 +161,82 @@ func runFilesUpload(cmd *cobra.Command, args []string) error {
 	return emitResult(cmd, name, fileEnvelope(&file))
 }
 
+const defaultAutoUploadWaitTimeout = 5 * time.Minute
+
+// uploadLocalFileForMedia uploads a local media file via the Files API
+// resumable protocol and waits until it becomes ACTIVE (unless finalize already
+// returned ACTIVE). Under --dry-run, it previews the start and chunk requests
+// keyless without reading file contents and returns nil, nil.
+func uploadLocalFileForMedia(cmd *cobra.Command, path, mimeType string) (*genai.File, error) {
+	source, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, usageError(fmt.Sprintf("file not found: %s", path))
+		}
+		return nil, usageError(fmt.Sprintf("cannot read file: %s", path))
+	}
+	defer source.Close()
+	info, err := source.Stat()
+	if err != nil {
+		return nil, usageError(fmt.Sprintf("cannot inspect file: %s", path))
+	}
+	if !info.Mode().IsRegular() {
+		return nil, usageError(fmt.Sprintf("not a regular file: %s", path))
+	}
+	if info.Size() == 0 {
+		return nil, usageError(fmt.Sprintf("file is empty: %s", path))
+	}
+
+	t, err := newRawTransport(cmd)
+	if err != nil {
+		return nil, err
+	}
+
+	displayName := filepath.Base(path)
+	meta := map[string]any{"file": map[string]any{"display_name": displayName}}
+	metaBytes, _ := json.Marshal(meta)
+	startURL := t.apiURL("upload/" + t.apiVersion + "/files")
+	startReq, err := t.newRequest(cmd.Context(), http.MethodPost, startURL, bytes.NewReader(metaBytes))
+	if err != nil {
+		return nil, err
+	}
+	startReq.Header.Set("Content-Type", "application/json")
+	setUploadStartHeaders(startReq, info.Size(), mimeType)
+
+	if !isDryRun(cmd) {
+		progress(cmd, "Auto-uploading %s (%d bytes, %s) via the Files API...", path, info.Size(), mimeType)
+	}
+	finalBody, err := t.resumableUpload(cmd, startReq, source, path, info.Size())
+	if err != nil {
+		return nil, err
+	}
+	if isDryRun(cmd) {
+		progress(cmd, "[DRY-RUN] --auto-upload: wait polling is response-dependent; the previewed request uses a placeholder file URI.")
+		return nil, nil
+	}
+	file, err := decodeUploadedFile(finalBody)
+	if err != nil {
+		return nil, runtimeError(err.Error())
+	}
+	if file.Name == nil || *file.Name == "" {
+		return nil, runtimeError("auto-upload finished but the response had no file name")
+	}
+	name := *file.Name
+	progress(cmd, "Uploaded %s as %s.", path, name)
+
+	if file.State != nil && *file.State == genai.FileStateActive {
+		return &file, nil
+	}
+	waited, err := t.waitActiveWithTimeout(cmd, name, defaultAutoUploadWaitTimeout)
+	if err != nil {
+		return nil, err
+	}
+	if waited != nil {
+		file = *waited
+	}
+	return &file, nil
+}
+
 // setUploadStartHeaders declares the resumable session a start request opens.
 func setUploadStartHeaders(req *http.Request, size int64, mimeType string) {
 	req.Header.Set("X-Goog-Upload-Protocol", "resumable")
@@ -349,6 +425,11 @@ func (t *rawTransport) streamUpload(ctx context.Context, uploadURL string, sourc
 // --wait-timeout deadline passes; every poll and sleep is bounded by that
 // deadline.
 func (t *rawTransport) waitActive(cmd *cobra.Command, name string) (*genai.File, error) {
+	timeout, _ := cmd.Flags().GetDuration("wait-timeout")
+	return t.waitActiveWithTimeout(cmd, name, timeout)
+}
+
+func (t *rawTransport) waitActiveWithTimeout(cmd *cobra.Command, name string, timeout time.Duration) (*genai.File, error) {
 	s, err := client.NewClient(cmd)
 	if err != nil {
 		return nil, err
@@ -357,7 +438,6 @@ func (t *rawTransport) waitActive(cmd *cobra.Command, name string) (*genai.File,
 	if err != nil {
 		return nil, err
 	}
-	timeout, _ := cmd.Flags().GetDuration("wait-timeout")
 	waitTimedOut := func() error {
 		return runtimeError(fmt.Sprintf("%s did not become ACTIVE within %s", name, timeout),
 			fmt.Sprintf("Check its state later: gemini-api files get %s", name))

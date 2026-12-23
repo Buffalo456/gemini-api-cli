@@ -191,6 +191,7 @@ func register(root *cobra.Command) error {
 	if err := attachProfileSupport(root); err != nil {
 		return err
 	}
+	attachAutoUploadFlag(root)
 
 	boundStdinReads(root)
 	attachMissingCredentialHelp(root)
